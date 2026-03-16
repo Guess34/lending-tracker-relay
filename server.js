@@ -1,50 +1,146 @@
 const express = require('express');
 const { WebSocketServer } = require('ws');
 const http = require('http');
+const fs = require('fs');
+const path = require('path');
 
 const app = express();
-app.use(express.json());
+app.use(express.json({ limit: '5mb' }));
 
 const PORT = process.env.PORT || 10000;
+const INVITE_FILE = path.join(__dirname, 'invite-codes.json');
+const STATE_FILE = path.join(__dirname, 'group-states.json');
 
 // --- In-memory stores ---
-const rooms = new Map();       // groupId -> Set<ws>
-const inviteCodes = new Map(); // code -> { groupId, groupJson, expiresAt }
+const rooms = new Map();        // groupId -> Set<ws>
+const inviteCodes = new Map();  // code (UPPERCASE) -> { groupId, groupJson, expiresAt }
+const groupStates = new Map();  // groupId -> { groupJson, dataJson, updatedAt }
 
-// --- REST endpoints ---
+// --- Persistence helpers (survive Render restarts) ---
+
+function loadFromFile(filePath) {
+	try {
+		if (fs.existsSync(filePath)) {
+			return JSON.parse(fs.readFileSync(filePath, 'utf8'));
+		}
+	} catch (e) {
+		console.warn(`Failed to load ${filePath}:`, e.message);
+	}
+	return null;
+}
+
+function saveToFile(filePath, map) {
+	try {
+		fs.writeFileSync(filePath, JSON.stringify(Object.fromEntries(map)), 'utf8');
+	} catch (e) {
+		console.warn(`Failed to save ${filePath}:`, e.message);
+	}
+}
+
+function loadInviteCodes() {
+	const data = loadFromFile(INVITE_FILE);
+	if (data) {
+		const now = Date.now();
+		for (const [code, entry] of Object.entries(data)) {
+			if (entry.expiresAt > now) {
+				inviteCodes.set(code.toUpperCase(), entry);
+			}
+		}
+		console.log(`Loaded ${inviteCodes.size} invite codes from disk`);
+	}
+}
+
+function loadGroupStates() {
+	const data = loadFromFile(STATE_FILE);
+	if (data) {
+		for (const [groupId, state] of Object.entries(data)) {
+			groupStates.set(groupId, state);
+		}
+		console.log(`Loaded ${groupStates.size} group states from disk`);
+	}
+}
+
+// Load on startup
+loadInviteCodes();
+loadGroupStates();
+
+// --- REST: Health ---
 
 app.get('/health', (_req, res) => {
 	const roomCount = rooms.size;
 	let connectionCount = 0;
 	for (const clients of rooms.values()) connectionCount += clients.size;
-	res.json({ status: 'ok', rooms: roomCount, connections: connectionCount });
+	res.json({
+		status: 'ok',
+		rooms: roomCount,
+		connections: connectionCount,
+		inviteCodes: inviteCodes.size,
+		groupStates: groupStates.size
+	});
 });
+
+// --- REST: Invite Codes ---
 
 app.post('/api/invite', (req, res) => {
 	const { code, groupId, groupJson } = req.body;
 	if (!code || !groupId || !groupJson) {
 		return res.status(400).json({ error: 'Missing code, groupId, or groupJson' });
 	}
-	inviteCodes.set(code, {
+	inviteCodes.set(code.toUpperCase(), {
 		groupId,
 		groupJson,
 		expiresAt: Date.now() + 24 * 60 * 60 * 1000
 	});
+	saveToFile(INVITE_FILE, inviteCodes);
+	console.log(`Stored invite code ${code.toUpperCase()} for group ${groupId}`);
 	res.json({ ok: true });
 });
 
 app.get('/api/invite/:code', (req, res) => {
-	const entry = inviteCodes.get(req.params.code);
+	const key = req.params.code.toUpperCase();
+	const entry = inviteCodes.get(key);
 	if (!entry || entry.expiresAt < Date.now()) {
-		inviteCodes.delete(req.params.code);
+		inviteCodes.delete(key);
+		saveToFile(INVITE_FILE, inviteCodes);
+		console.log(`Invite code ${key} not found or expired`);
 		return res.status(404).json({ error: 'Invalid or expired invite code' });
 	}
+	console.log(`Invite code ${key} looked up successfully`);
 	res.json({ groupId: entry.groupId, groupJson: entry.groupJson });
 });
 
 app.delete('/api/invite/:code', (req, res) => {
-	inviteCodes.delete(req.params.code);
+	const key = req.params.code.toUpperCase();
+	inviteCodes.delete(key);
+	saveToFile(INVITE_FILE, inviteCodes);
+	console.log(`Invite code ${key} consumed`);
 	res.json({ ok: true });
+});
+
+// --- REST: Group State (catch-up sync for offline members) ---
+
+app.post('/api/state/:groupId', (req, res) => {
+	const { groupId } = req.params;
+	const { groupJson, dataJson } = req.body;
+	if (!groupJson) {
+		return res.status(400).json({ error: 'Missing groupJson' });
+	}
+	groupStates.set(groupId, {
+		groupJson,
+		dataJson: dataJson || null,
+		updatedAt: Date.now()
+	});
+	saveToFile(STATE_FILE, groupStates);
+	res.json({ ok: true });
+});
+
+app.get('/api/state/:groupId', (req, res) => {
+	const { groupId } = req.params;
+	const state = groupStates.get(groupId);
+	if (!state) {
+		return res.status(404).json({ error: 'No state found for this group' });
+	}
+	res.json(state);
 });
 
 // --- HTTP + WebSocket server ---
@@ -68,6 +164,17 @@ wss.on('connection', (ws) => {
 			ws._playerName = msg.playerName || null;
 			// Notify room size
 			broadcastRoomSize(msg.groupId);
+			// Send latest group state to the joining client (catch-up)
+			const state = groupStates.get(msg.groupId);
+			if (state && ws.readyState === 1) {
+				ws.send(JSON.stringify({
+					type: 'state',
+					groupId: msg.groupId,
+					groupJson: state.groupJson,
+					dataJson: state.dataJson,
+					updatedAt: state.updatedAt
+				}));
+			}
 		}
 		else if (msg.type === 'leave' && msg.groupId) {
 			leaveRoom(ws, msg.groupId);
@@ -81,6 +188,17 @@ wss.on('connection', (ws) => {
 				if (client !== ws && client.readyState === 1) {
 					client.send(payload);
 				}
+			}
+		}
+		else if (msg.type === 'state' && msg.groupId) {
+			// Client is pushing updated state — store it
+			if (msg.groupJson) {
+				groupStates.set(msg.groupId, {
+					groupJson: msg.groupJson,
+					dataJson: msg.dataJson || null,
+					updatedAt: Date.now()
+				});
+				saveToFile(STATE_FILE, groupStates);
 			}
 		}
 	});
@@ -117,8 +235,16 @@ function broadcastRoomSize(groupId) {
 // --- Cleanup expired invite codes every hour ---
 setInterval(() => {
 	const now = Date.now();
+	let removed = 0;
 	for (const [code, entry] of inviteCodes) {
-		if (entry.expiresAt < now) inviteCodes.delete(code);
+		if (entry.expiresAt < now) {
+			inviteCodes.delete(code);
+			removed++;
+		}
+	}
+	if (removed > 0) {
+		saveToFile(INVITE_FILE, inviteCodes);
+		console.log(`Cleaned up ${removed} expired invite codes`);
 	}
 }, 60 * 60 * 1000);
 

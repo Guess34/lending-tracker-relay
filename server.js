@@ -16,6 +16,11 @@ const rooms = new Map();        // groupId -> Set<ws>
 const inviteCodes = new Map();  // code (UPPERCASE) -> { groupId, groupJson, expiresAt }
 const groupStates = new Map();  // groupId -> { groupJson, dataJson, updatedAt }
 
+// Tracks the last /keepalive ping so clients can coordinate their schedules.
+// Updated only by /keepalive (not every request) so multiple clients can
+// piggyback on one active pinger's cycle instead of all pinging independently.
+let lastKeepaliveTime = Date.now();
+
 // --- Persistence helpers (survive Render restarts) ---
 
 function loadFromFile(filePath) {
@@ -76,6 +81,22 @@ app.get('/health', (_req, res) => {
 		connections: connectionCount,
 		inviteCodes: inviteCodes.size,
 		groupStates: groupStates.size
+	});
+});
+
+// --- REST: Keepalive ---
+// Clients call this periodically (~every 12 min) to prevent Render free-tier
+// spindown, which wipes the ephemeral filesystem and loses invite codes.
+// Response includes lastPingAgoSeconds so clients can align schedules and
+// avoid redundant pings when multiple users are online.
+
+app.get('/keepalive', (_req, res) => {
+	const now = Date.now();
+	const lastPingAgoSeconds = Math.floor((now - lastKeepaliveTime) / 1000);
+	lastKeepaliveTime = now;
+	res.json({
+		now,
+		lastPingAgoSeconds
 	});
 });
 

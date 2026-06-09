@@ -1,0 +1,39 @@
+name: Keep relay warm
+
+# Pings the relay's /keepalive endpoint on a schedule so Render's free tier never
+# hits its 15-minute idle spindown (which wipes the ephemeral filesystem and loses
+# all invite codes + group states). This closes the "owner generated a code, went
+# offline, server slept and wiped the code before the joiner used it" gap.
+#
+# CAVEATS:
+#  - GitHub disables scheduled workflows after 60 days with no repo commits. The
+#    workflow_dispatch trigger lets you re-enable it manually, or just push a commit.
+#  - Scheduled runs can be delayed several minutes under GitHub load; */10 leaves
+#    margin under the 15-min spindown but isn't a hard guarantee.
+#  - Actions minutes are FREE for public repos. If this repo is PRIVATE, ~144 runs/day
+#    will exceed the 2000 free minutes/month - use an external pinger instead
+#    (e.g. cron-job.org or UptimeRobot pointed at the /keepalive URL, every 10 min).
+
+on:
+  schedule:
+    - cron: '*/10 * * * *'   # every 10 minutes
+  workflow_dispatch: {}       # allow manual runs from the Actions tab
+
+jobs:
+  ping:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Ping /keepalive (with cold-start retries)
+        run: |
+          URL="https://lending-tracker-relay.onrender.com/keepalive"
+          for i in 1 2 3 4; do
+            code=$(curl -s -o /dev/null -w "%{http_code}" --max-time 90 "$URL" || echo "000")
+            if [ "$code" = "200" ]; then
+              echo "keepalive OK on attempt $i (HTTP $code)"
+              exit 0
+            fi
+            echo "attempt $i got HTTP $code; server may be cold-starting, retrying in 25s..."
+            sleep 25
+          done
+          echo "keepalive failed after 4 attempts"
+          exit 1

@@ -139,21 +139,11 @@ app.delete('/api/invite/:code', (req, res) => {
 });
 
 // --- REST: Group State (catch-up sync for offline members) ---
-
-app.post('/api/state/:groupId', (req, res) => {
-	const { groupId } = req.params;
-	const { groupJson, dataJson } = req.body;
-	if (!groupJson) {
-		return res.status(400).json({ error: 'Missing groupJson' });
-	}
-	groupStates.set(groupId, {
-		groupJson,
-		dataJson: dataJson || null,
-		updatedAt: Date.now()
-	});
-	saveToFile(STATE_FILE, groupStates);
-	res.json({ ok: true });
-});
+//
+// There is deliberately no POST endpoint: state is only written through the
+// signed WebSocket 'state' message (below), and clients verify that signature
+// before applying a fetched snapshot. An unauthenticated POST would let anyone
+// who knows a groupId seed a forged snapshot that the next member adopts.
 
 app.get('/api/state/:groupId', (req, res) => {
 	const { groupId } = req.params;
@@ -161,6 +151,8 @@ app.get('/api/state/:groupId', (req, res) => {
 	if (!state) {
 		return res.status(404).json({ error: 'No state found for this group' });
 	}
+	// Includes publisher/timestamp/signature so the fetching client can verify
+	// the snapshot was produced by a member holding the group secret.
 	res.json(state);
 });
 
@@ -185,17 +177,10 @@ wss.on('connection', (ws) => {
 			ws._playerName = msg.playerName || null;
 			// Notify room size
 			broadcastRoomSize(msg.groupId);
-			// Send latest group state to the joining client (catch-up)
-			const state = groupStates.get(msg.groupId);
-			if (state && ws.readyState === 1) {
-				ws.send(JSON.stringify({
-					type: 'state',
-					groupId: msg.groupId,
-					groupJson: state.groupJson,
-					dataJson: state.dataJson,
-					updatedAt: state.updatedAt
-				}));
-			}
+			// Catch-up is no longer pushed here. The joining client fetches the
+			// stored snapshot itself via GET /api/state/:groupId (a request it
+			// initiates to the configured relay, so it can trust the response).
+			// Live pushes below are authenticated per-message instead.
 		}
 		else if (msg.type === 'leave' && msg.groupId) {
 			leaveRoom(ws, msg.groupId);
@@ -212,14 +197,42 @@ wss.on('connection', (ws) => {
 			}
 		}
 		else if (msg.type === 'state' && msg.groupId) {
-			// Client is pushing updated state — store it
+			// Client is pushing updated state — store it for GET /api/state catch-up.
+			// Keep publisher/timestamp/signature so a later fetch can be verified.
 			if (msg.groupJson) {
 				groupStates.set(msg.groupId, {
 					groupJson: msg.groupJson,
 					dataJson: msg.dataJson || null,
+					publisher: msg.publisher || null,
+					timestamp: msg.timestamp || null,
+					signature: msg.signature || null,
 					updatedAt: Date.now()
 				});
 				saveToFile(STATE_FILE, groupStates);
+
+				// Broadcast the update live to all OTHER clients in the room so
+				// changes appear without a restart. The signature/publisher/timestamp
+				// are relayed verbatim; the relay cannot forge them (it has no group
+				// secret), and receivers verify the HMAC before applying, so a client
+				// that lacks the secret cannot inject a state that peers will accept.
+				const clients = rooms.get(msg.groupId);
+				if (clients) {
+					const payload = JSON.stringify({
+						type: 'state',
+						groupId: msg.groupId,
+						groupJson: msg.groupJson,
+						dataJson: msg.dataJson || null,
+						publisher: msg.publisher || null,
+						timestamp: msg.timestamp || null,
+						signature: msg.signature || null,
+						live: true
+					});
+					for (const client of clients) {
+						if (client !== ws && client.readyState === 1) {
+							client.send(payload);
+						}
+					}
+				}
 			}
 		}
 	});

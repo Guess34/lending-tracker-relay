@@ -164,6 +164,12 @@ const wss = new WebSocketServer({ server });
 wss.on('connection', (ws) => {
 	ws._rooms = new Set();
 	ws._playerName = null;
+	ws._world = 0;
+	// Liveness flag for the heartbeat sweep below. A client that crashes or loses
+	// network never sends a close frame; without ping/pong its readyState stays
+	// OPEN and it would sit in presence forever.
+	ws.isAlive = true;
+	ws.on('pong', () => { ws.isAlive = true; });
 
 	ws.on('message', (raw) => {
 		let msg;
@@ -175,8 +181,15 @@ wss.on('connection', (ws) => {
 			rooms.get(msg.groupId).add(ws);
 			ws._rooms.add(msg.groupId);
 			ws._playerName = msg.playerName || null;
+			ws._world = typeof msg.world === 'number' ? msg.world : 0;
 			// Notify room size
 			broadcastRoomSize(msg.groupId);
+			// Presence: tell everyone (incl. this joiner) exactly who is connected
+			// to the room right now. This is the authoritative "who is online" signal
+			// — a member is online iff their client holds an open ws here, which needs
+			// no friends-list relationship. Re-sending 'join' (e.g. after a world hop)
+			// refreshes their world and re-broadcasts. See broadcastPresence.
+			broadcastPresence(msg.groupId);
 			// Catch-up is no longer pushed here. The joining client fetches the
 			// stored snapshot itself via GET /api/state/:groupId (a request it
 			// initiates to the configured relay, so it can trust the response).
@@ -252,6 +265,8 @@ function leaveRoom(ws, groupId) {
 			rooms.delete(groupId);
 		} else {
 			broadcastRoomSize(groupId);
+			// Someone left — refresh everyone's presence so they drop offline promptly.
+			broadcastPresence(groupId);
 		}
 	}
 	ws._rooms.delete(groupId);
@@ -265,6 +280,51 @@ function broadcastRoomSize(groupId) {
 		if (client.readyState === 1) client.send(payload);
 	}
 }
+
+// Broadcast the authoritative list of players currently connected to the room.
+// De-duplicates by player name (same account on two clients counts once) and
+// keeps a real world number over 0 when available. Clients treat anyone in this
+// list as online, independent of friends chat / friends list.
+function broadcastPresence(groupId) {
+	const clients = rooms.get(groupId);
+	if (!clients) return;
+	const byName = new Map(); // lower-name -> { name, world }
+	for (const client of clients) {
+		if (client.readyState !== 1) continue;
+		const name = client._playerName;
+		if (!name) continue;
+		const key = name.toLowerCase();
+		const existing = byName.get(key);
+		const world = typeof client._world === 'number' ? client._world : 0;
+		if (!existing) {
+			byName.set(key, { name, world });
+		} else if ((!existing.world || existing.world <= 0) && world > 0) {
+			existing.world = world;
+		}
+	}
+	const players = Array.from(byName.values());
+	const payload = JSON.stringify({ type: 'presence', groupId, players });
+	for (const client of clients) {
+		if (client.readyState === 1) client.send(payload);
+	}
+}
+
+// --- Dead-socket heartbeat sweep ---
+// Ping every client ~30s; terminate any that didn't pong since the last sweep.
+// terminate() fires the socket's 'close' event -> leaveRoom -> presence
+// re-broadcast, so a crashed/dropped member falls off everyone's roster within
+// ~60s instead of lingering "online" until the OS TCP timeout (minutes/never).
+const HEARTBEAT_INTERVAL_MS = 30 * 1000;
+setInterval(() => {
+	for (const ws of wss.clients) {
+		if (ws.isAlive === false) {
+			ws.terminate();
+			continue;
+		}
+		ws.isAlive = false;
+		try { ws.ping(); } catch (e) { /* socket already dying */ }
+	}
+}, HEARTBEAT_INTERVAL_MS);
 
 // --- Cleanup expired invite codes every hour ---
 setInterval(() => {

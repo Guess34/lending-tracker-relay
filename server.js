@@ -113,6 +113,14 @@ const indexed = new Set();          // index members we know exist, to skip redu
 // they are quarantined: never served as 404, never written over.
 const unreadable = new Set();
 
+// Fingerprint of the last content actually written per key. Clients re-publish
+// unchanged state on a timer (a keep-fresh heartbeat), which would otherwise
+// spend a storage command every few minutes per client per group forever.
+// Skipping identical writes makes cost track real activity instead of uptime.
+// Only the meaningful fields are fingerprinted — the record's updatedAt stamp
+// changes on every push and would defeat the comparison.
+const lastWritten = new Map();
+
 function noteStorageError(where, e) {
 	storageLastError = { where, message: String(e && e.message || e).slice(0, 200), at: Date.now() };
 	console.warn(`Upstash ${where} failed:`, storageLastError.message);
@@ -294,7 +302,12 @@ async function loadInviteCodes() {
 async function loadGroupStates() {
 	if (useUpstash) {
 		const stored = await kvLoadAll(K_STATE_INDEX, K_STATE);
-		for (const [groupId, state] of stored) groupStates.set(groupId, state);
+		for (const [groupId, state] of stored) {
+			groupStates.set(groupId, state);
+			// Seed the write-dedupe fingerprint, so a client re-publishing the same
+			// state after a restart doesn't cost a redundant write.
+			lastWritten.set(groupId, `${state.groupJson} ${state.dataJson || ''}`);
+		}
 		console.log(`Loaded ${groupStates.size} group states from Upstash`);
 		return;
 	}
@@ -541,8 +554,16 @@ wss.on('connection', (ws) => {
 				const degraded = useUpstash && (!storageHealthy || unreadable.has(msg.groupId));
 				if (!degraded) {
 					groupStates.set(msg.groupId, record);
-					kvPut(K_STATE(msg.groupId), K_STATE_INDEX, msg.groupId, record);
-					saveToFile(STATE_FILE, groupStates);
+					// Only spend a storage write when the content actually changed.
+					// Clients re-publish identical state on a timer, and persisting
+					// that would burn quota proportional to uptime rather than to
+					// real activity.
+					const fingerprint = `${msg.groupJson} ${msg.dataJson || ''}`;
+					if (lastWritten.get(msg.groupId) !== fingerprint) {
+						lastWritten.set(msg.groupId, fingerprint);
+						kvPut(K_STATE(msg.groupId), K_STATE_INDEX, msg.groupId, record);
+						saveToFile(STATE_FILE, groupStates);
+					}
 				}
 
 				// Broadcast the update live to all OTHER clients in the room so

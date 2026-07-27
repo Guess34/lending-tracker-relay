@@ -21,7 +21,186 @@ const groupStates = new Map();  // groupId -> { groupJson, dataJson, updatedAt }
 // piggyback on one active pinger's cycle instead of all pinging independently.
 let lastKeepaliveTime = Date.now();
 
-// --- Persistence helpers (survive Render restarts) ---
+// --- Durable storage ---------------------------------------------------------
+//
+// Render's free tier gives this process an EPHEMERAL filesystem: it is wiped on
+// every redeploy AND every wake from the 15-minute idle spindown. Anything kept
+// only in these JSON files silently disappears — which is how a member who
+// joined while the owner was offline could vanish from the group entirely.
+//
+// So when Upstash Redis credentials are present we persist there instead, and
+// the wipes stop mattering. Without them we fall back to the original files, so
+// the server keeps working unconfigured (just as lossily as before).
+//
+// Set in the Render dashboard -> Environment:
+//   UPSTASH_REDIS_REST_URL
+//   UPSTASH_REDIS_REST_TOKEN
+// Never commit these.
+
+const UPSTASH_URL = (process.env.UPSTASH_REDIS_REST_URL || '').replace(/\/+$/, '');
+const UPSTASH_TOKEN = process.env.UPSTASH_REDIS_REST_TOKEN || '';
+const useUpstash = Boolean(UPSTASH_URL && UPSTASH_TOKEN);
+
+const UPSTASH_TIMEOUT_MS = 5000;   // no request may hang the process
+const STORAGE_LOAD_BUDGET_MS = 10000; // hard cap on how long boot waits for storage
+const MAX_VALUE_BYTES = 800 * 1024;   // stay under Upstash's request-size limit
+
+// One key per record rather than one big blob, so a write only sends the record
+// that changed. NOTE: a single group's own snapshot can still grow large — see
+// the MAX_VALUE_BYTES guard in kvPut, which reports instead of failing silently.
+const K_STATE = (id) => `lt:state:${id}`;
+const K_INVITE = (code) => `lt:invite:${code}`;
+const K_STATE_INDEX = 'lt:states';    // SET of groupIds
+const K_INVITE_INDEX = 'lt:invites';  // SET of codes
+
+// storageHealthy = "we successfully READ our durable state at boot". Until that
+// is true we must never WRITE, or a transient read failure at startup would let
+// the first client's partial view overwrite everyone's real data — exactly the
+// data loss this whole change exists to prevent.
+let storageHealthy = !useUpstash;   // file mode has nothing to fail
+let storageLastError = null;
+const indexed = new Set();          // index members we know exist, to skip redundant SADDs
+
+// Records that EXIST in storage but that we could not read back (corrupt JSON).
+// These are the dangerous ones: the overall load "succeeded", so writes are
+// enabled, yet for these specific records we hold nothing. Serving them as
+// "absent" would invite a client to reseed and overwrite the stored copy — so
+// they are quarantined: never served as 404, never written over.
+const unreadable = new Set();
+
+function noteStorageError(where, e) {
+	storageLastError = { where, message: String(e && e.message || e).slice(0, 200), at: Date.now() };
+	console.warn(`Upstash ${where} failed:`, storageLastError.message);
+}
+
+async function upstashFetch(path, body) {
+	const res = await fetch(`${UPSTASH_URL}${path}`, {
+		method: 'POST',
+		headers: {
+			Authorization: `Bearer ${UPSTASH_TOKEN}`,
+			'Content-Type': 'application/json'
+		},
+		body: JSON.stringify(body),
+		// Without this a hung connection would block startup forever and the
+		// process would never bind a port.
+		signal: AbortSignal.timeout(UPSTASH_TIMEOUT_MS)
+	});
+	if (!res.ok) {
+		throw new Error(`${res.status} ${(await res.text()).slice(0, 200)}`);
+	}
+	return res.json();
+}
+
+/** One command: ['SET', key, value] -> result */
+async function upstash(command) {
+	return (await upstashFetch('', command)).result;
+}
+
+/**
+ * Several commands in ONE round trip. /pipeline returns HTTP 200 with an array
+ * of per-command {result} | {error}, so errors must be inspected explicitly —
+ * res.ok alone would not catch them.
+ */
+async function upstashPipeline(commands) {
+	if (!commands.length) return [];
+	const arr = await upstashFetch('/pipeline', commands);
+	const bad = Array.isArray(arr) ? arr.find((x) => x && x.error) : null;
+	if (bad) throw new Error(`pipeline: ${String(bad.error).slice(0, 200)}`);
+	return (arr || []).map((x) => (x ? x.result : null));
+}
+
+// Writes are serialised per key. Two state pushes for the same group can be
+// milliseconds apart, and two in-flight HTTP requests have no ordering
+// guarantee — without this the OLDER snapshot could land last and stick.
+const kvChains = new Map();
+function kvEnqueue(key, task) {
+	const prev = kvChains.get(key) || Promise.resolve();
+	const next = prev.then(task, task).catch((e) => noteStorageError(`write ${key}`, e));
+	kvChains.set(key, next);
+	next.finally(() => { if (kvChains.get(key) === next) kvChains.delete(key); });
+	return next;
+}
+
+/**
+ * Store one record and index it. Fire-and-forget: a storage blip must never
+ * break sync. ttlSeconds lets Redis expire the record itself, so invite codes
+ * cannot outlive their validity even if the hourly sweep never runs.
+ */
+function kvPut(key, indexKey, member, value, ttlSeconds) {
+	if (!useUpstash || !storageHealthy) return;
+	// Never write over a record we failed to read — we'd be replacing data we
+	// cannot see with a view that may be less complete.
+	if (unreadable.has(member)) return;
+	const json = JSON.stringify(value);
+	if (json.length > MAX_VALUE_BYTES) {
+		noteStorageError(`write ${key}`, new Error(`record too large (${json.length} bytes) — not persisted`));
+		return;
+	}
+	const setCmd = ttlSeconds > 0
+		? ['SET', key, json, 'EX', String(Math.ceil(ttlSeconds))]
+		: ['SET', key, json];
+	const tag = `${indexKey}|${member}`;
+	kvEnqueue(key, async () => {
+		if (indexed.has(tag)) {
+			await upstash(setCmd);
+		} else {
+			// One request for both, so the value can't land without its index entry
+			await upstashPipeline([setCmd, ['SADD', indexKey, member]]);
+			indexed.add(tag);
+		}
+	});
+}
+
+/** Remove one record from storage and its index. */
+function kvDelete(key, indexKey, member) {
+	if (!useUpstash || !storageHealthy) return;
+	const tag = `${indexKey}|${member}`;
+	kvEnqueue(key, async () => {
+		await upstashPipeline([['DEL', key], ['SREM', indexKey, member]]);
+		indexed.delete(tag);
+	});
+}
+
+/** Read every indexed record back into a Map at startup, in two round trips. */
+async function kvLoadAll(indexKey, keyFor) {
+	const out = new Map();
+	if (!useUpstash) return out;
+	const members = (await upstash(['SMEMBERS', indexKey])) || [];
+	if (!members.length) return out;
+	// One pipelined batch instead of N sequential GETs: boot latency is added to
+	// every cold start, and this server cold-starts on every spindown wake.
+	const values = await upstashPipeline(members.map((m) => ['GET', keyFor(m)]));
+	const orphans = [];
+	members.forEach((m, i) => {
+		indexed.add(`${indexKey}|${m}`);
+		const raw = values[i];
+		if (!raw) {
+			// Value gone (TTL expired) but the index still lists it — tidy up, or
+			// these accumulate forever. Done here rather than via kvDelete because
+			// writes are correctly blocked until the load succeeds.
+			orphans.push(m);
+			return;
+		}
+		try { out.set(m, JSON.parse(raw)); unreadable.delete(m); }
+		catch (e) {
+			// The record is THERE, we just can't decode it. Quarantine it rather
+			// than letting it look absent — see the `unreadable` comment.
+			unreadable.add(m);
+			noteStorageError(`parse ${keyFor(m)}`, e);
+		}
+	});
+	if (orphans.length) {
+		try {
+			await upstash(['SREM', indexKey, ...orphans]);
+			orphans.forEach((m) => indexed.delete(`${indexKey}|${m}`));
+		} catch (e) {
+			noteStorageError('index cleanup', e); // cosmetic, never fatal
+		}
+	}
+	return out;
+}
+
+// --- File persistence (fallback when Upstash isn't configured) ---
 
 function loadFromFile(filePath) {
 	try {
@@ -35,6 +214,7 @@ function loadFromFile(filePath) {
 }
 
 function saveToFile(filePath, map) {
+	if (useUpstash) return; // Upstash is the source of truth; skip the disposable disk
 	try {
 		fs.writeFileSync(filePath, JSON.stringify(Object.fromEntries(map)), 'utf8');
 	} catch (e) {
@@ -42,10 +222,21 @@ function saveToFile(filePath, map) {
 	}
 }
 
-function loadInviteCodes() {
+async function loadInviteCodes() {
+	const now = Date.now();
+	if (useUpstash) {
+		const stored = await kvLoadAll(K_INVITE_INDEX, K_INVITE);
+		for (const [code, entry] of stored) {
+			// Expired entries are simply not loaded; Redis reaps the keys itself
+			// via the TTL set in kvPut, so no write is needed here (and writes are
+			// blocked until the load succeeds anyway).
+			if (entry && entry.expiresAt > now) inviteCodes.set(code.toUpperCase(), entry);
+		}
+		console.log(`Loaded ${inviteCodes.size} invite codes from Upstash`);
+		return;
+	}
 	const data = loadFromFile(INVITE_FILE);
 	if (data) {
-		const now = Date.now();
 		for (const [code, entry] of Object.entries(data)) {
 			if (entry.expiresAt > now) {
 				inviteCodes.set(code.toUpperCase(), entry);
@@ -55,7 +246,13 @@ function loadInviteCodes() {
 	}
 }
 
-function loadGroupStates() {
+async function loadGroupStates() {
+	if (useUpstash) {
+		const stored = await kvLoadAll(K_STATE_INDEX, K_STATE);
+		for (const [groupId, state] of stored) groupStates.set(groupId, state);
+		console.log(`Loaded ${groupStates.size} group states from Upstash`);
+		return;
+	}
 	const data = loadFromFile(STATE_FILE);
 	if (data) {
 		for (const [groupId, state] of Object.entries(data)) {
@@ -65,9 +262,43 @@ function loadGroupStates() {
 	}
 }
 
-// Load on startup
-loadInviteCodes();
-loadGroupStates();
+// Load on startup. With Upstash this is the whole point: state survives the
+// wipe that every redeploy and every idle-spindown wake inflicts on the disk.
+//
+// Two rules make this safe:
+//  - the wait is BOUNDED, so a hung storage call can never stop the port opening;
+//  - storageHealthy only becomes true on a genuine successful read. Until then
+//    every write is refused, because booting empty and then accepting a client's
+//    partial view would overwrite the very data we failed to read.
+const storageReady = (async () => {
+	console.log(useUpstash
+		? 'Storage: Upstash Redis (durable)'
+		: 'Storage: local files (EPHEMERAL — data is lost on redeploy/spindown). '
+			+ 'Set UPSTASH_REDIS_REST_URL and UPSTASH_REDIS_REST_TOKEN to persist.');
+	try {
+		const load = (async () => {
+			await loadInviteCodes();
+			await loadGroupStates();
+		})();
+		await Promise.race([
+			load,
+			new Promise((_, reject) => setTimeout(
+				() => reject(new Error(`storage load exceeded ${STORAGE_LOAD_BUDGET_MS}ms`)),
+				STORAGE_LOAD_BUDGET_MS).unref())
+		]);
+		storageHealthy = true;
+		if (useUpstash) console.log('Storage load OK — writes enabled');
+	} catch (e) {
+		storageHealthy = false;
+		noteStorageError('startup load', e);
+		console.error('DEGRADED: could not read durable storage. Serving live traffic, '
+			+ 'but NOT writing (so nothing already stored can be overwritten). '
+			+ 'Check UPSTASH_REDIS_REST_URL / UPSTASH_REDIS_REST_TOKEN.');
+	}
+})();
+
+// A storage hiccup must never take the process down.
+process.on('unhandledRejection', (e) => noteStorageError('unhandled', e));
 
 // --- REST: Health ---
 
@@ -77,6 +308,14 @@ app.get('/health', (_req, res) => {
 	for (const clients of rooms.values()) connectionCount += clients.size;
 	res.json({
 		status: 'ok',
+		// 'upstash' = data survives redeploys and idle spindown.
+		// 'ephemeral-file' = data is LOST on every wipe (credentials not set).
+		storage: useUpstash ? 'upstash' : 'ephemeral-file',
+		// Reality, not configuration: false means the credentials are set but the
+		// data could not actually be read (bad token, quota, outage), so writes are
+		// suspended to protect what is already stored.
+		storageHealthy,
+		storageLastError,
 		rooms: roomCount,
 		connections: connectionCount,
 		inviteCodes: inviteCodes.size,
@@ -107,23 +346,35 @@ app.post('/api/invite', (req, res) => {
 	if (!code || !groupId || !groupJson) {
 		return res.status(400).json({ error: 'Missing code, groupId, or groupJson' });
 	}
-	inviteCodes.set(code.toUpperCase(), {
+	const key = code.toUpperCase();
+	const entry = {
 		groupId,
 		groupJson,
 		expiresAt: Date.now() + 24 * 60 * 60 * 1000
-	});
+	};
+	inviteCodes.set(key, entry);
+	// 24h TTL so Redis expires the code itself even if this process never runs
+	// its hourly sweep again (spindown/redeploy makes that likely).
+	kvPut(K_INVITE(key), K_INVITE_INDEX, key, entry, 24 * 60 * 60);
 	saveToFile(INVITE_FILE, inviteCodes);
-	console.log(`Stored invite code ${code.toUpperCase()} for group ${groupId}`);
+	console.log(`Stored invite code ${key} for group ${groupId}`);
 	res.json({ ok: true });
 });
 
 app.get('/api/invite/:code', (req, res) => {
 	const key = req.params.code.toUpperCase();
 	const entry = inviteCodes.get(key);
-	if (!entry || entry.expiresAt < Date.now()) {
+	if (!entry) {
+		// Never seen it — this endpoint is public, so spending storage commands on
+		// codes that never existed would let anyone drain the quota.
+		console.log(`Invite code ${key} not found`);
+		return res.status(404).json({ error: 'Invalid or expired invite code' });
+	}
+	if (entry.expiresAt < Date.now()) {
 		inviteCodes.delete(key);
+		kvDelete(K_INVITE(key), K_INVITE_INDEX, key);
 		saveToFile(INVITE_FILE, inviteCodes);
-		console.log(`Invite code ${key} not found or expired`);
+		console.log(`Invite code ${key} expired`);
 		return res.status(404).json({ error: 'Invalid or expired invite code' });
 	}
 	console.log(`Invite code ${key} looked up successfully`);
@@ -132,8 +383,12 @@ app.get('/api/invite/:code', (req, res) => {
 
 app.delete('/api/invite/:code', (req, res) => {
 	const key = req.params.code.toUpperCase();
-	inviteCodes.delete(key);
-	saveToFile(INVITE_FILE, inviteCodes);
+	const existed = inviteCodes.delete(key);
+	// Public endpoint: only spend storage commands on codes that actually existed.
+	if (existed) {
+		kvDelete(K_INVITE(key), K_INVITE_INDEX, key);
+		saveToFile(INVITE_FILE, inviteCodes);
+	}
 	console.log(`Invite code ${key} consumed`);
 	res.json({ ok: true });
 });
@@ -149,6 +404,13 @@ app.get('/api/state/:groupId', (req, res) => {
 	const { groupId } = req.params;
 	const state = groupStates.get(groupId);
 	if (!state) {
+		// "I couldn't read storage" is NOT the same as "this group has no state".
+		// Answering 404 in that case would tell the client the group is empty, and
+		// its own partial view would then become the new truth. 503 makes the
+		// client treat it as a transient failure and retry instead.
+		if (useUpstash && (!storageHealthy || unreadable.has(groupId))) {
+			return res.status(503).json({ error: 'Storage unavailable — try again shortly' });
+		}
 		return res.status(404).json({ error: 'No state found for this group' });
 	}
 	// Includes publisher/timestamp/signature so the fetching client can verify
@@ -213,15 +475,25 @@ wss.on('connection', (ws) => {
 			// Client is pushing updated state — store it for GET /api/state catch-up.
 			// Keep publisher/timestamp/signature so a later fetch can be verified.
 			if (msg.groupJson) {
-				groupStates.set(msg.groupId, {
+				const record = {
 					groupJson: msg.groupJson,
 					dataJson: msg.dataJson || null,
 					publisher: msg.publisher || null,
 					timestamp: msg.timestamp || null,
 					signature: msg.signature || null,
 					updatedAt: Date.now()
-				});
-				saveToFile(STATE_FILE, groupStates);
+				};
+				// While storage is degraded we deliberately do NOT cache this in
+				// memory either: doing so would make /api/state answer 200 with this
+				// one client's view as authoritative catch-up, which is the same
+				// "first client becomes the truth" failure the 503 guard prevents —
+				// just moved from disk into RAM. Live relaying below still works.
+				const degraded = useUpstash && (!storageHealthy || unreadable.has(msg.groupId));
+				if (!degraded) {
+					groupStates.set(msg.groupId, record);
+					kvPut(K_STATE(msg.groupId), K_STATE_INDEX, msg.groupId, record);
+					saveToFile(STATE_FILE, groupStates);
+				}
 
 				// Broadcast the update live to all OTHER clients in the room so
 				// changes appear without a restart. The signature/publisher/timestamp
@@ -333,6 +605,7 @@ setInterval(() => {
 	for (const [code, entry] of inviteCodes) {
 		if (entry.expiresAt < now) {
 			inviteCodes.delete(code);
+			kvDelete(K_INVITE(code), K_INVITE_INDEX, code);
 			removed++;
 		}
 	}
@@ -342,6 +615,11 @@ setInterval(() => {
 	}
 }, 60 * 60 * 1000);
 
-server.listen(PORT, () => {
-	console.log(`Relay server running on port ${PORT}`);
+// Wait for stored state to load before accepting traffic, so a client that
+// connects the instant we wake doesn't get told the group has no state (which
+// it would then "helpfully" overwrite with its own partial view).
+storageReady.finally(() => {
+	server.listen(PORT, () => {
+		console.log(`Relay server running on port ${PORT}`);
+	});
 });

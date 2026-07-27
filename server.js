@@ -49,9 +49,16 @@ function printableAscii(s) {
 	return String(s).replace(/[^\x21-\x7E]/g, '');
 }
 
+// Upstash's console shows credentials as KEY="value", so the quotes are very
+// easy to copy along with the value. Render stores them literally, and the
+// result fails in a way that looks nothing like a stray quote.
+function unquote(s) {
+	return String(s).replace(/^['"]+/, '').replace(/['"]+$/, '');
+}
+
 let urlDiagnostic = null;
 const UPSTASH_URL = (() => {
-	const cleaned = printableAscii(RAW_UPSTASH_URL);
+	const cleaned = unquote(printableAscii(RAW_UPSTASH_URL));
 	if (!cleaned) return '';
 	const withScheme = /^https?:\/\//i.test(cleaned) ? cleaned : `https://${cleaned}`;
 	try {
@@ -71,7 +78,7 @@ const UPSTASH_URL = (() => {
 		return '';
 	}
 })();
-const UPSTASH_TOKEN = printableAscii(RAW_UPSTASH_TOKEN);
+const UPSTASH_TOKEN = unquote(printableAscii(RAW_UPSTASH_TOKEN));
 const useUpstash = Boolean(UPSTASH_URL && UPSTASH_TOKEN);
 
 if (RAW_UPSTASH_URL && !UPSTASH_URL) {

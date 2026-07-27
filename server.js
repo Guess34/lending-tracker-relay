@@ -37,22 +37,46 @@ let lastKeepaliveTime = Date.now();
 //   UPSTASH_REDIS_REST_TOKEN
 // Never commit these.
 
-// trim() first: values pasted into a dashboard almost always carry a trailing
-// newline or space, and fetch() rejects the result with an opaque
-// "Failed to parse URL" that looks nothing like a whitespace problem.
-const UPSTASH_URL = (process.env.UPSTASH_REDIS_REST_URL || '').trim().replace(/\/+$/, '');
-const UPSTASH_TOKEN = (process.env.UPSTASH_REDIS_REST_TOKEN || '').trim();
+// Values pasted into a dashboard routinely carry a trailing newline, a
+// non-breaking space, or a zero-width character. trim() does NOT remove
+// zero-width characters, and fetch() then rejects the value with an opaque
+// "Failed to parse URL" that looks nothing like an invisible-character
+// problem. So: keep only printable ASCII, then normalise via the URL parser.
+const RAW_UPSTASH_URL = process.env.UPSTASH_REDIS_REST_URL || '';
+const RAW_UPSTASH_TOKEN = process.env.UPSTASH_REDIS_REST_TOKEN || '';
+
+function printableAscii(s) {
+	return String(s).replace(/[^\x21-\x7E]/g, '');
+}
+
+let urlDiagnostic = null;
+const UPSTASH_URL = (() => {
+	const cleaned = printableAscii(RAW_UPSTASH_URL);
+	if (!cleaned) return '';
+	const withScheme = /^https?:\/\//i.test(cleaned) ? cleaned : `https://${cleaned}`;
+	try {
+		// .origin drops any stray path/query and yields a canonical base
+		return new URL(withScheme).origin;
+	} catch (e) {
+		// Report what was actually received (the URL is not the secret; the token
+		// is, and it is never surfaced) so this is diagnosable without logs.
+		urlDiagnostic = {
+			problem: e.message,
+			rawLength: RAW_UPSTASH_URL.length,
+			cleanedLength: cleaned.length,
+			strippedCharCodes: Array.from(RAW_UPSTASH_URL)
+				.filter((c) => !/[\x21-\x7E]/.test(c))
+				.map((c) => c.charCodeAt(0))
+		};
+		return '';
+	}
+})();
+const UPSTASH_TOKEN = printableAscii(RAW_UPSTASH_TOKEN);
 const useUpstash = Boolean(UPSTASH_URL && UPSTASH_TOKEN);
 
-if (useUpstash) {
-	// Fail loudly and early rather than once per request.
-	try {
-		const u = new URL(UPSTASH_URL);
-		if (u.protocol !== 'https:') throw new Error(`expected https, got ${u.protocol}`);
-	} catch (e) {
-		console.error(`UPSTASH_REDIS_REST_URL is not a valid https URL (${e.message}). `
-			+ 'Copy the REST URL from the Upstash console, e.g. https://xxxx.upstash.io');
-	}
+if (RAW_UPSTASH_URL && !UPSTASH_URL) {
+	console.error('UPSTASH_REDIS_REST_URL could not be parsed as a URL:', urlDiagnostic,
+		'\nCopy the REST URL from the Upstash console, e.g. https://xxxx.upstash.io');
 }
 
 const UPSTASH_TIMEOUT_MS = 5000;   // no request may hang the process
@@ -330,6 +354,11 @@ app.get('/health', (_req, res) => {
 		// suspended to protect what is already stored.
 		storageHealthy,
 		storageLastError,
+		// Only present when the configured URL could not be parsed. Contains no
+		// secret — the token is never exposed here.
+		urlDiagnostic,
+		upstashHost: UPSTASH_URL || null,
+		tokenLength: UPSTASH_TOKEN.length,
 		rooms: roomCount,
 		connections: connectionCount,
 		inviteCodes: inviteCodes.size,

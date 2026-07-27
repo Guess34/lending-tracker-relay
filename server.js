@@ -121,6 +121,17 @@ const unreadable = new Set();
 // changes on every push and would defeat the comparison.
 const lastWritten = new Map();
 
+/**
+ * Content fingerprint for a stored group record. The relay-set updatedAt stamp
+ * is deliberately excluded — it changes on every push, so including it would
+ * mean no two pushes ever compared equal and the dedupe would never fire.
+ * U+0000 cannot occur in JSON text, so it separates the two fields with no
+ * risk of one field's tail being confused for the next field's head.
+ */
+function stateFingerprint(groupJson, dataJson) {
+	return `${groupJson}\u0000${dataJson || ''}`;
+}
+
 function noteStorageError(where, e) {
 	storageLastError = { where, message: String(e && e.message || e).slice(0, 200), at: Date.now() };
 	console.warn(`Upstash ${where} failed:`, storageLastError.message);
@@ -168,7 +179,13 @@ async function upstashPipeline(commands) {
 const kvChains = new Map();
 function kvEnqueue(key, task) {
 	const prev = kvChains.get(key) || Promise.resolve();
-	const next = prev.then(task, task).catch((e) => noteStorageError(`write ${key}`, e));
+	// Resolves true only when the write actually landed. Callers that cache a
+	// "already stored this" marker must key off that, or a swallowed failure
+	// would make them skip every retry.
+	const next = prev.then(task, task).then(
+		() => true,
+		(e) => { noteStorageError(`write ${key}`, e); return false; }
+	);
 	kvChains.set(key, next);
 	next.finally(() => { if (kvChains.get(key) === next) kvChains.delete(key); });
 	return next;
@@ -180,20 +197,20 @@ function kvEnqueue(key, task) {
  * cannot outlive their validity even if the hourly sweep never runs.
  */
 function kvPut(key, indexKey, member, value, ttlSeconds) {
-	if (!useUpstash || !storageHealthy) return;
+	if (!useUpstash || !storageHealthy) return Promise.resolve(false);
 	// Never write over a record we failed to read — we'd be replacing data we
 	// cannot see with a view that may be less complete.
-	if (unreadable.has(member)) return;
+	if (unreadable.has(member)) return Promise.resolve(false);
 	const json = JSON.stringify(value);
 	if (json.length > MAX_VALUE_BYTES) {
 		noteStorageError(`write ${key}`, new Error(`record too large (${json.length} bytes) — not persisted`));
-		return;
+		return Promise.resolve(false);
 	}
 	const setCmd = ttlSeconds > 0
 		? ['SET', key, json, 'EX', String(Math.ceil(ttlSeconds))]
 		: ['SET', key, json];
 	const tag = `${indexKey}|${member}`;
-	kvEnqueue(key, async () => {
+	return kvEnqueue(key, async () => {
 		if (indexed.has(tag)) {
 			await upstash(setCmd);
 		} else {
@@ -306,7 +323,7 @@ async function loadGroupStates() {
 			groupStates.set(groupId, state);
 			// Seed the write-dedupe fingerprint, so a client re-publishing the same
 			// state after a restart doesn't cost a redundant write.
-			lastWritten.set(groupId, `${state.groupJson} ${state.dataJson || ''}`);
+			lastWritten.set(groupId, stateFingerprint(state.groupJson, state.dataJson));
 		}
 		console.log(`Loaded ${groupStates.size} group states from Upstash`);
 		return;
@@ -558,10 +575,18 @@ wss.on('connection', (ws) => {
 					// Clients re-publish identical state on a timer, and persisting
 					// that would burn quota proportional to uptime rather than to
 					// real activity.
-					const fingerprint = `${msg.groupJson} ${msg.dataJson || ''}`;
+					const fingerprint = stateFingerprint(msg.groupJson, msg.dataJson);
 					if (lastWritten.get(msg.groupId) !== fingerprint) {
-						lastWritten.set(msg.groupId, fingerprint);
-						kvPut(K_STATE(msg.groupId), K_STATE_INDEX, msg.groupId, record);
+						// Record the fingerprint only once the write has actually landed.
+						// Marking it up front would let one swallowed failure — an oversize
+						// record, a transient Upstash error — suppress every identical
+						// retry that follows, stranding the group at whatever was last
+						// persisted with nothing in the logs after the first error.
+						const gid = msg.groupId;
+						kvPut(K_STATE(gid), K_STATE_INDEX, gid, record).then((stored) => {
+							if (stored) lastWritten.set(gid, fingerprint);
+							else lastWritten.delete(gid);
+						});
 						saveToFile(STATE_FILE, groupStates);
 					}
 				}

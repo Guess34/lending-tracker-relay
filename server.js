@@ -37,9 +37,23 @@ let lastKeepaliveTime = Date.now();
 //   UPSTASH_REDIS_REST_TOKEN
 // Never commit these.
 
-const UPSTASH_URL = (process.env.UPSTASH_REDIS_REST_URL || '').replace(/\/+$/, '');
-const UPSTASH_TOKEN = process.env.UPSTASH_REDIS_REST_TOKEN || '';
+// trim() first: values pasted into a dashboard almost always carry a trailing
+// newline or space, and fetch() rejects the result with an opaque
+// "Failed to parse URL" that looks nothing like a whitespace problem.
+const UPSTASH_URL = (process.env.UPSTASH_REDIS_REST_URL || '').trim().replace(/\/+$/, '');
+const UPSTASH_TOKEN = (process.env.UPSTASH_REDIS_REST_TOKEN || '').trim();
 const useUpstash = Boolean(UPSTASH_URL && UPSTASH_TOKEN);
+
+if (useUpstash) {
+	// Fail loudly and early rather than once per request.
+	try {
+		const u = new URL(UPSTASH_URL);
+		if (u.protocol !== 'https:') throw new Error(`expected https, got ${u.protocol}`);
+	} catch (e) {
+		console.error(`UPSTASH_REDIS_REST_URL is not a valid https URL (${e.message}). `
+			+ 'Copy the REST URL from the Upstash console, e.g. https://xxxx.upstash.io');
+	}
+}
 
 const UPSTASH_TIMEOUT_MS = 5000;   // no request may hang the process
 const STORAGE_LOAD_BUDGET_MS = 10000; // hard cap on how long boot waits for storage

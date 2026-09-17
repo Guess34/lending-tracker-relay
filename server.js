@@ -128,8 +128,30 @@ const lastWritten = new Map();
  * U+0000 cannot occur in JSON text, so it separates the two fields with no
  * risk of one field's tail being confused for the next field's head.
  */
+// Fields that differ between plugin versions but say nothing about whether
+// the group actually CHANGED. During a staggered rollout an updated and a
+// not-yet-updated client publish different shapes of the same state, so
+// without this every heartbeat from every member counts as a change and
+// gets written - which is quota proportional to headcount and uptime
+// rather than to real activity.
+//
+// COMPARISON ONLY. The stored bytes are never touched: they are covered by
+// a signature the clients verify, and editing one would break every client.
+const VOLATILE_FIELDS = /"(syncSecret|disbandedAt|disbandedBy)":("[^"]*"|-?\d+|null),?/g;
+
+function normaliseForFingerprint(json) {
+	if (typeof json !== 'string') return json;
+	// Removing a field leaves the comma that separated it, and whether that
+	// comma is leading or trailing depends on where the field sat - so the two
+	// client versions would STILL differ without tidying the separators.
+	return json.replace(VOLATILE_FIELDS, '')
+		.replace(/,+/g, ',')
+		.replace(/,}/g, '}')
+		.replace(/{,/g, '{');
+}
+
 function stateFingerprint(groupJson, dataJson) {
-	return `${groupJson}\u0000${dataJson || ''}`;
+	return `${normaliseForFingerprint(groupJson)}\u0000${dataJson || ''}`;
 }
 
 function noteStorageError(where, e) {

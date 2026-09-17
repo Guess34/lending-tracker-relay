@@ -3,7 +3,6 @@ const { WebSocketServer } = require('ws');
 const http = require('http');
 const fs = require('fs');
 const path = require('path');
-const crypto = require('crypto');
 
 const app = express();
 app.use(express.json({ limit: '5mb' }));
@@ -97,12 +96,6 @@ const MAX_VALUE_BYTES = 800 * 1024;   // stay under Upstash's request-size limit
 const K_STATE = (id) => `lt:state:${id}`;
 const K_INVITE = (code) => `lt:invite:${code}`;
 const K_STATE_INDEX = 'lt:states';    // SET of groupIds
-const K_SEALED = 'lt:sealed';         // SET of disbanded groupIds
-// A sealed record is KEPT, not deleted. The tombstone is what an offline
-// member needs in order to learn the group is gone - delete the record and
-// their catch-up 404s, leaving them on a group that no longer exists. What
-// remains holds no roster, no items and no secret, so the cost is bytes.
-const SEAL_TTL_SECONDS = 60 * 24 * 3600;
 const K_INVITE_INDEX = 'lt:invites';  // SET of codes
 
 // storageHealthy = "we successfully READ our durable state at boot". Until that
@@ -135,8 +128,8 @@ const lastWritten = new Map();
  * U+0000 cannot occur in JSON text, so it separates the two fields with no
  * risk of one field's tail being confused for the next field's head.
  */
-function stateFingerprint(groupJson, dataJson, deleteToken) {
-	return `${groupJson}\u0000${dataJson || ''}\u0000${deleteToken || ''}`;
+function stateFingerprint(groupJson, dataJson) {
+	return `${groupJson}\u0000${dataJson || ''}`;
 }
 
 function noteStorageError(where, e) {
@@ -183,8 +176,6 @@ async function upstashPipeline(commands) {
 // Writes are serialised per key. Two state pushes for the same group can be
 // milliseconds apart, and two in-flight HTTP requests have no ordering
 // guarantee — without this the OLDER snapshot could land last and stick.
-// Disbanded groups. Nothing may ever be written to one again.
-const sealed = new Set();
 const kvChains = new Map();
 function kvEnqueue(key, task) {
 	const prev = kvChains.get(key) || Promise.resolve();
@@ -332,18 +323,9 @@ async function loadGroupStates() {
 			groupStates.set(groupId, state);
 			// Seed the write-dedupe fingerprint, so a client re-publishing the same
 			// state after a restart doesn't cost a redundant write.
-			lastWritten.set(groupId, stateFingerprint(state.groupJson, state.dataJson, state.deleteToken));
-			if (state.sealed) sealed.add(groupId);
+			lastWritten.set(groupId, stateFingerprint(state.groupJson, state.dataJson));
 		}
-		try {
-			const ids = await upstash(['SMEMBERS', K_SEALED]);
-			if (Array.isArray(ids)) for (const id of ids) sealed.add(id);
-		} catch (e) {
-			// Not fatal, but it means a disbanded group could accept writes again
-			// until the next boot, so it must be loud.
-			noteStorageError('load sealed set', e);
-		}
-		console.log(`Loaded ${groupStates.size} group states from Upstash (${sealed.size} sealed)`);
+		console.log(`Loaded ${groupStates.size} group states from Upstash`);
 		return;
 	}
 	const data = loadFromFile(STATE_FILE);
@@ -351,8 +333,7 @@ async function loadGroupStates() {
 		for (const [groupId, state] of Object.entries(data)) {
 			groupStates.set(groupId, state);
 		}
-		for (const [gid, st2] of groupStates) if (st2 && st2.sealed) sealed.add(gid);
-		console.log(`Loaded ${groupStates.size} group states from disk (${sealed.size} sealed)`);
+		console.log(`Loaded ${groupStates.size} group states from disk`);
 	}
 }
 
@@ -418,8 +399,7 @@ app.get('/health', (_req, res) => {
 		rooms: roomCount,
 		connections: connectionCount,
 		inviteCodes: inviteCodes.size,
-		groupStates: groupStates.size,
-		sealedGroups: sealed.size
+		groupStates: groupStates.size
 	});
 });
 
@@ -443,10 +423,6 @@ app.get('/keepalive', (_req, res) => {
 
 app.post('/api/invite', (req, res) => {
 	const { code, groupId, groupJson } = req.body;
-	// A disbanded group can never be re-invited into.
-	if (groupId && sealed.has(groupId)) {
-		return res.status(410).json({ error: 'This group has been disbanded' });
-	}
 	if (!code || !groupId || !groupJson) {
 		return res.status(400).json({ error: 'Missing code, groupId, or groupJson' });
 	}
@@ -468,10 +444,6 @@ app.post('/api/invite', (req, res) => {
 app.get('/api/invite/:code', (req, res) => {
 	const key = req.params.code.toUpperCase();
 	const entry = inviteCodes.get(key);
-	// A code minted before the group was disbanded must not resolve.
-	if (entry && sealed.has(entry.groupId)) {
-		return res.status(404).json({ error: 'Invalid or expired invite code' });
-	}
 	if (!entry) {
 		// Never seen it — this endpoint is public, so spending storage commands on
 		// codes that never existed would let anyone drain the quota.
@@ -523,105 +495,7 @@ app.get('/api/state/:groupId', (req, res) => {
 	}
 	// Includes publisher/timestamp/signature so the fetching client can verify
 	// the snapshot was produced by a member holding the group secret.
-	// The delete credential must never leave the server or the seal gate is
-	// decorative. tokenBound lets you verify binding without leaking it.
-	const { deleteToken, ...safe } = state;
-	res.json({ ...safe, tokenBound: Boolean(deleteToken) });
-});
-
-
-/**
- * Disband a group: replace its stored record with the client's tombstone
- * snapshot and freeze the key against all further writes.
- *
- * The record is SEALED, not deleted. That tombstone is the only way an offline
- * member ever learns the group is gone — delete it and their catch-up fetch
- * 404s, leaving them on a group that no longer exists. What survives holds no
- * roster, no items and no secret, and expires on its own after SEAL_TTL_SECONDS.
- */
-app.post('/api/seal/:groupId', (req, res) => {
-	const gid = req.params.groupId;
-
-	// Never act destructively on a view we could not read.
-	if (useUpstash && (!storageHealthy || unreadable.has(gid))) {
-		return res.status(503).json({ error: 'Storage unavailable, try again shortly' });
-	}
-
-	const { groupJson, dataJson, publisher, timestamp, signature } = req.body || {};
-	if (!groupJson || !signature) {
-		return res.status(400).json({ error: 'groupJson and signature are required' });
-	}
-
-	// No unbound tier. The disbanding client's own state push binds the token
-	// moments earlier, so the legitimate path always finds a binding — and
-	// refusing unbound seals is what stops anyone disbanding a stranger's group.
-	const bound = (groupStates.get(gid) || {}).deleteToken;
-	if (!bound) {
-		return res.status(403).json({ error: 'No delete token bound for this group' });
-	}
-	const presented = Buffer.from(String(req.get('X-Group-Token') || ''));
-	const expected = Buffer.from(String(bound));
-	if (presented.length !== expected.length || !crypto.timingSafeEqual(presented, expected)) {
-		return res.status(403).json({ error: 'Invalid group token' });
-	}
-
-	const record = {
-		groupJson,
-		dataJson: dataJson || null,
-		publisher: publisher || null,
-		timestamp: timestamp || null,
-		signature,
-		deleteToken: bound,
-		sealed: true,
-		updatedAt: Date.now()
-	};
-
-	sealed.add(gid);
-	groupStates.set(gid, record);
-	lastWritten.delete(gid);
-
-	// Through the SAME per-key chain the heartbeat uses. Writing outside it would
-	// genuinely race an in-flight push and let the pre-disband record land last.
-	kvEnqueue(K_STATE(gid), async () => {
-		await upstashPipeline([
-			['SET', K_STATE(gid), JSON.stringify(record), 'EX', String(SEAL_TTL_SECONDS)],
-			['SADD', K_SEALED, gid]
-		]);
-	});
-	saveToFile(STATE_FILE, groupStates);
-
-	// Every invite bound to the group dies with it.
-	let invitesRemoved = 0;
-	for (const [code, entry] of [...inviteCodes]) {
-		if (entry && entry.groupId === gid) {
-			inviteCodes.delete(code);
-			kvDelete(K_INVITE(code), K_INVITE_INDEX, code);
-			invitesRemoved++;
-		}
-	}
-	if (invitesRemoved > 0) saveToFile(INVITE_FILE, inviteCodes);
-
-	// Announce it as an ordinary live state frame, so clients that predate this
-	// endpoint apply the tombstone through the path they already have.
-	const clients = rooms.get(gid);
-	if (clients) {
-		const payload = JSON.stringify({
-			type: 'state',
-			groupId: gid,
-			groupJson,
-			dataJson: dataJson || null,
-			publisher: publisher || null,
-			timestamp: timestamp || null,
-			signature,
-			live: true
-		});
-		for (const client of clients) {
-			if (client.readyState === 1) client.send(payload);
-		}
-	}
-
-	console.log(`Group ${gid} sealed by ${publisher || 'unknown'} (${invitesRemoved} invite codes removed)`);
-	res.json({ ok: true, sealed: true, invitesRemoved });
+	res.json(state);
 });
 
 // --- HTTP + WebSocket server ---
@@ -687,10 +561,6 @@ wss.on('connection', (ws) => {
 			}
 		}
 		else if (msg.type === 'state' && msg.groupId) {
-			// A disbanded group is final. Refusing here is what stops a peer's
-			// in-flight heartbeat landing after the disband and resurrecting the
-			// roster, items and secret we just replaced with a tombstone.
-			if (sealed.has(msg.groupId)) return;
 			// Client is pushing updated state — store it for GET /api/state catch-up.
 			// Keep publisher/timestamp/signature so a later fetch can be verified.
 			if (msg.groupJson) {
@@ -702,15 +572,6 @@ wss.on('connection', (ws) => {
 					signature: msg.signature || null,
 					updatedAt: Date.now()
 				};
-
-				// Bearer credential for POST /api/seal, bound on FIRST sight and never
-				// rebindable. Derived client-side from the group secret, so only a
-				// member can produce it - and a later mismatched token is ignored
-				// rather than rejected, so nobody can steal a bound group.
-				const prevRecord = groupStates.get(msg.groupId);
-				record.deleteToken = (prevRecord && prevRecord.deleteToken)
-					? prevRecord.deleteToken
-					: (msg.deleteToken || null);
 				// While storage is degraded we deliberately do NOT cache this in
 				// memory either: doing so would make /api/state answer 200 with this
 				// one client's view as authoritative catch-up, which is the same
@@ -723,7 +584,7 @@ wss.on('connection', (ws) => {
 					// Clients re-publish identical state on a timer, and persisting
 					// that would burn quota proportional to uptime rather than to
 					// real activity.
-					const fingerprint = stateFingerprint(msg.groupJson, msg.dataJson, record.deleteToken);
+					const fingerprint = stateFingerprint(msg.groupJson, msg.dataJson);
 					if (lastWritten.get(msg.groupId) !== fingerprint) {
 						// Record the fingerprint only once the write has actually landed.
 						// Marking it up front would let one swallowed failure — an oversize

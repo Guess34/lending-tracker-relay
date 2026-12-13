@@ -113,6 +113,32 @@ const indexed = new Set();          // index members we know exist, to skip redu
 // they are quarantined: never served as 404, never written over.
 const unreadable = new Set();
 
+// Challenge Board keeps many small records here, all named "cb1-...". Reading
+// every one at boot would push the load toward its budget, and missing that
+// budget stops writes for everyone. So they stay in storage until first asked
+// for: notLoaded holds the ones the index lists that we have not read yet.
+const isCbRecord = (id) => typeof id === 'string' && id.startsWith('cb1-');
+// A record's name is all an outsider needs to find its group's room, and an
+// invite code is all they need to join, so the errors shown on /health name a
+// Challenge Board key without them.
+const shownKey = (key) => (key.startsWith('lt:state:cb1-') ? 'lt:state:cb1-...'
+	: key.startsWith('lt:invite:CB_') ? 'lt:invite:CB_...' : key);
+const notLoaded = new Set();
+const pendingReads = new Map();     // name -> its one read in flight, shared by every ask
+// name -> when its last read failed (performance.now(), so a clock change
+// cannot shorten or stretch the wait). While storage is failing, asking again
+// at once would spend a storage command per request, so it waits a little.
+const readFailedAt = new Map();
+const READ_RETRY_MS = 10000;
+
+// Set in the host's dashboard, for Lending Tracker's safety, and only shown on
+// /health when set: how many Challenge Board records plugins may grow to, and a
+// switch that has every Challenge Board plugin stop until it is taken off. The
+// plugins do what these say; the relay itself treats their traffic as before.
+const rawCbMax = (process.env.CB_MAX_RECORDS || '').trim();
+const cbMaxRecords = rawCbMax !== '' && Number(rawCbMax) >= 0 && Number.isFinite(Number(rawCbMax)) ? Math.floor(Number(rawCbMax)) : undefined;
+const cbStop = process.env.CB_STOP === '1' ? true : undefined;
+
 // Fingerprint of the last content actually written per key. Clients re-publish
 // unchanged state on a timer (a keep-fresh heartbeat), which would otherwise
 // spend a storage command every few minutes per client per group forever.
@@ -215,7 +241,7 @@ function kvEnqueue(key, task) {
 	// would make them skip every retry.
 	const next = prev.then(task, task).then(
 		() => true,
-		(e) => { noteStorageError(`write ${key}`, e); return false; }
+		(e) => { noteStorageError(`write ${shownKey(key)}`, e); return false; }
 	);
 	kvChains.set(key, next);
 	next.finally(() => { if (kvChains.get(key) === next) kvChains.delete(key); });
@@ -234,7 +260,7 @@ function kvPut(key, indexKey, member, value, ttlSeconds) {
 	if (unreadable.has(member)) return Promise.resolve(false);
 	const json = JSON.stringify(value);
 	if (json.length > MAX_VALUE_BYTES) {
-		noteStorageError(`write ${key}`, new Error(`record too large (${json.length} bytes) — not persisted`));
+		noteStorageError(`write ${shownKey(key)}`, new Error(`record too large (${json.length} bytes) — not persisted`));
 		return Promise.resolve(false);
 	}
 	const setCmd = ttlSeconds > 0
@@ -263,10 +289,18 @@ function kvDelete(key, indexKey, member) {
 }
 
 /** Read every indexed record back into a Map at startup, in two round trips. */
-async function kvLoadAll(indexKey, keyFor) {
+async function kvLoadAll(indexKey, keyFor, later) {
 	const out = new Map();
 	if (!useUpstash) return out;
-	const members = (await upstash(['SMEMBERS', indexKey])) || [];
+	const listed = (await upstash(['SMEMBERS', indexKey])) || [];
+	// Challenge Board records are only noted in `later` and read on first ask.
+	// They stay indexed, so a later write for one skips the SADD.
+	const members = later ? listed.filter((m) => {
+		if (!isCbRecord(m)) return true;
+		indexed.add(`${indexKey}|${m}`);
+		later.add(m);
+		return false;
+	}) : listed;
 	if (!members.length) return out;
 	// One pipelined batch instead of N sequential GETs: boot latency is added to
 	// every cold start, and this server cold-starts on every spindown wake.
@@ -299,6 +333,61 @@ async function kvLoadAll(indexKey, keyFor) {
 		}
 	}
 	return out;
+}
+
+/**
+ * Read one record left in storage at boot (see notLoaded). Asks that arrive
+ * while it is in flight share it. Never rejects: a failed read leaves the name
+ * not loaded, so it is answered 503 and the next ask tries again.
+ */
+function readOnFirstAsk(groupId) {
+	if (pendingReads.has(groupId)) return pendingReads.get(groupId);
+	const read = (async () => {
+		let raw;
+		// The labels this puts on /health carry no name: a record name is all an
+		// outsider needs to find a group's room.
+		try {
+			raw = await upstash(['GET', K_STATE(groupId)]);
+			// Only null means gone. A reply with no result or anything but text says
+			// nothing about the record, so it is a failed read, never "gone" (that
+			// would answer 404 for a record that exists) and never quarantined.
+			if (raw !== null && typeof raw !== 'string') throw new Error('reply was not a stored value');
+		} catch (e) {
+			readFailedAt.set(groupId, performance.now());
+			noteStorageError('read on first ask', e);
+			return;
+		}
+		readFailedAt.delete(groupId);
+		// A push that landed while we waited is newer than what we read: keep it.
+		if (groupStates.has(groupId)) return;
+		if (raw === null) {
+			// Value gone but the index still lists it. The index entry is left alone:
+			// a tidy here could land after a newer push's SADD and hide that record
+			// after a restart. Forgetting it was indexed makes the next write re-add it.
+			notLoaded.delete(groupId);
+			indexed.delete(`${K_STATE_INDEX}|${groupId}`);
+			return;
+		}
+		let state, fingerprint;
+		try {
+			state = JSON.parse(raw);
+			// Only an object can be a record we stored. Anything else is undecodable
+			// too (and 0, false or "" would otherwise be answered as a false 404).
+			if (!state || typeof state !== 'object') throw new Error('not a stored record');
+			fingerprint = stateFingerprint(state.groupJson, state.dataJson);
+		} catch (e) {
+			// There but undecodable: quarantined exactly as at boot.
+			unreadable.add(groupId);
+			noteStorageError('parse on first ask', e);
+			return;
+		}
+		groupStates.set(groupId, state);
+		// Seeded as at boot, so re-publishing the same state costs no write.
+		lastWritten.set(groupId, fingerprint);
+		notLoaded.delete(groupId);
+	})().finally(() => pendingReads.delete(groupId));
+	pendingReads.set(groupId, read);
+	return read;
 }
 
 // --- File persistence (fallback when Upstash isn't configured) ---
@@ -349,7 +438,7 @@ async function loadInviteCodes() {
 
 async function loadGroupStates() {
 	if (useUpstash) {
-		const stored = await kvLoadAll(K_STATE_INDEX, K_STATE);
+		const stored = await kvLoadAll(K_STATE_INDEX, K_STATE, notLoaded);
 		for (const [groupId, state] of stored) {
 			groupStates.set(groupId, state);
 			// Seed the write-dedupe fingerprint, so a client re-publishing the same
@@ -412,6 +501,9 @@ app.get('/health', (_req, res) => {
 	const roomCount = rooms.size;
 	let connectionCount = 0;
 	for (const clients of rooms.values()) connectionCount += clients.size;
+	// Challenge Board records we know of: still in storage, or read into memory.
+	let cbRecords = notLoaded.size;
+	for (const id of groupStates.keys()) if (isCbRecord(id) && !notLoaded.has(id)) cbRecords++;
 	res.json({
 		status: 'ok',
 		// 'upstash' = data survives redeploys and idle spindown.
@@ -430,7 +522,10 @@ app.get('/health', (_req, res) => {
 		rooms: roomCount,
 		connections: connectionCount,
 		inviteCodes: inviteCodes.size,
-		groupStates: groupStates.size
+		groupStates: groupStates.size,
+		cbRecords,
+		cbMaxRecords,
+		cbStop
 	});
 });
 
@@ -513,6 +608,20 @@ app.delete('/api/invite/:code', (req, res) => {
 // before applying a fetched snapshot. An unauthenticated POST would let anyone
 // who knows a groupId seed a forged snapshot that the next member adopts.
 
+// A Challenge Board record left in storage at boot is read on its first ask,
+// then answered by the handler below as if it had been in memory all along.
+// Only a name the index listed is ever read: this endpoint is public, so any
+// other name must never cost a storage command.
+app.get('/api/state/:groupId', (req, res, next) => {
+	const { groupId } = req.params;
+	if (!notLoaded.has(groupId) || groupStates.has(groupId) || !storageHealthy || unreadable.has(groupId)) {
+		return next();
+	}
+	// Failed a moment ago: answered 503 below without another storage command.
+	if (readFailedAt.has(groupId) && performance.now() - readFailedAt.get(groupId) < READ_RETRY_MS) return next();
+	readOnFirstAsk(groupId).then(() => next(), next);
+});
+
 app.get('/api/state/:groupId', (req, res) => {
 	const { groupId } = req.params;
 	const state = groupStates.get(groupId);
@@ -521,7 +630,8 @@ app.get('/api/state/:groupId', (req, res) => {
 		// Answering 404 in that case would tell the client the group is empty, and
 		// its own partial view would then become the new truth. 503 makes the
 		// client treat it as a transient failure and retry instead.
-		if (useUpstash && (!storageHealthy || unreadable.has(groupId))) {
+		// The same goes for a record the read above could not load.
+		if (useUpstash && (!storageHealthy || unreadable.has(groupId) || notLoaded.has(groupId))) {
 			return res.status(503).json({ error: 'Storage unavailable — try again shortly' });
 		}
 		return res.status(404).json({ error: 'No state found for this group' });

@@ -154,6 +154,15 @@ function stateFingerprint(groupJson, dataJson) {
 	return `${normaliseForFingerprint(groupJson)}\u0000${dataJson || ''}`;
 }
 
+// K_STATE and stateFingerprint both drop a message field into a template
+// string. Text and numbers always convert, and so does an ordinary object (it
+// becomes "[object Object]"). But an object can be shaped so the conversion
+// itself throws - {"toString":1} is enough - and nothing here expects that.
+// This asks "would it convert?" up front. The value itself is never changed.
+function canBeText(value) {
+	try { String(value); return true; } catch { return false; }
+}
+
 function noteStorageError(where, e) {
 	storageLastError = { where, message: String(e && e.message || e).slice(0, 200), at: Date.now() };
 	console.warn(`Upstash ${where} failed:`, storageLastError.message);
@@ -445,7 +454,9 @@ app.get('/keepalive', (_req, res) => {
 
 app.post('/api/invite', (req, res) => {
 	const { code, groupId, groupJson } = req.body;
-	if (!code || !groupId || !groupJson) {
+	// code must be text (toUpperCase below) and groupId must convert to text (the
+	// log line below). Anything else is a malformed request, not a server error.
+	if (typeof code !== 'string' || !code || !groupId || !groupJson || !canBeText(groupId)) {
 		return res.status(400).json({ error: 'Missing code, groupId, or groupJson' });
 	}
 	const key = code.toUpperCase();
@@ -525,6 +536,28 @@ app.get('/api/state/:groupId', (req, res) => {
 const server = http.createServer(app);
 const wss = new WebSocketServer({ server });
 
+// Safety net for socket event handlers. A throw inside a ws listener is not a
+// failed promise, so the unhandledRejection hook above never sees it: it is an
+// uncaught exception, Node exits, Render restarts the process, and every
+// member's connection drops at once. Anyone can open a socket here, so a
+// message that trips a bug must cost one log line, never the whole relay.
+//
+// Deliberately NOT process.on('uncaughtException'): that would also swallow
+// errors from places where carrying on is not known to be safe. Here we know
+// exactly what was interrupted - one message from one client - and the worst
+// outcome is that one message being half-handled.
+function safely(what, handler) {
+	return (...args) => {
+		try {
+			handler(...args);
+		} catch (e) {
+			// Error plus the first two stack lines: enough to find the line to fix.
+			const where = String(e && e.stack || e).split('\n').slice(0, 3).map((s) => s.trim()).join(' | ');
+			console.warn(`Ignored a ${what} that threw:`, where.slice(0, 300));
+		}
+	};
+}
+
 wss.on('connection', (ws) => {
 	ws._rooms = new Set();
 	ws._playerName = null;
@@ -534,17 +567,27 @@ wss.on('connection', (ws) => {
 	// OPEN and it would sit in presence forever.
 	ws.isAlive = true;
 	ws.on('pong', () => { ws.isAlive = true; });
+	// ws reports a broken frame (bad UTF-8, an unmasked or oversized frame) by
+	// emitting 'error' on the socket, and Node turns an 'error' event that has
+	// no listener into an uncaught exception - the same whole-relay crash as
+	// above. ws is already closing the socket by then, so just say what happened.
+	ws.on('error', (e) => console.warn('Socket error:', String(e && e.message || e).slice(0, 200)));
 
-	ws.on('message', (raw) => {
+	ws.on('message', safely('message', (raw) => {
 		let msg;
 		try { msg = JSON.parse(raw); } catch { return; }
+		// "null" is valid JSON, so it gets past the parse above, and reading .type
+		// off null throws. Everything this relay understands is a JSON object.
+		if (msg === null || typeof msg !== 'object') return;
 
 		if (msg.type === 'join' && msg.groupId) {
 			// Join room
 			if (!rooms.has(msg.groupId)) rooms.set(msg.groupId, new Set());
 			rooms.get(msg.groupId).add(ws);
 			ws._rooms.add(msg.groupId);
-			ws._playerName = msg.playerName || null;
+			// Text only: broadcastPresence calls toLowerCase() on it. Anything
+			// else counts as "no name" - in the room, just not listed.
+			ws._playerName = (typeof msg.playerName === 'string' && msg.playerName) || null;
 			ws._world = typeof msg.world === 'number' ? msg.world : 0;
 			// Notify room size
 			broadcastRoomSize(msg.groupId);
@@ -585,7 +628,9 @@ wss.on('connection', (ws) => {
 		else if (msg.type === 'state' && msg.groupId) {
 			// Client is pushing updated state — store it for GET /api/state catch-up.
 			// Keep publisher/timestamp/signature so a later fetch can be verified.
-			if (msg.groupJson) {
+			// A state whose key or content cannot become text (see canBeText) is
+			// refused here, before anything is cached, rather than half-stored.
+			if (msg.groupJson && canBeText(msg.groupId) && canBeText(msg.groupJson) && canBeText(msg.dataJson)) {
 				const record = {
 					groupJson: msg.groupJson,
 					dataJson: msg.dataJson || null,
@@ -647,7 +692,7 @@ wss.on('connection', (ws) => {
 				}
 			}
 		}
-	});
+	}));
 
 	ws.on('close', () => {
 		for (const groupId of ws._rooms) {
@@ -691,7 +736,8 @@ function broadcastPresence(groupId) {
 	for (const client of clients) {
 		if (client.readyState !== 1) continue;
 		const name = client._playerName;
-		if (!name) continue;
+		// Text only, checked here as well as at join: leave and close land here too.
+		if (typeof name !== 'string' || !name) continue;
 		const key = name.toLowerCase();
 		const existing = byName.get(key);
 		const world = typeof client._world === 'number' ? client._world : 0;
